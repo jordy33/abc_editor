@@ -5,9 +5,12 @@ and `Ins`. Every ABC bar becomes one `<measure>` in both parts, including
 explicit rests, so the file opens as a normal two-staff score in MuseScore or
 Logic Pro instead of a pile of per-section fragments.
 
-The ABC remains the source of truth for bars, sections, tempo, key, and chord
-symbols. Import replaces **only the notes** and refuses to guess when the bar
-structure changed. Export preflights with `build_score` and uses the exact
+The ABC remains the source of truth for bars, sections, tempo and key. Import
+replaces **the notes and the chord symbols** -- so harmony can be reworked in
+MuseScore and brought back for YuE2 -- and refuses to guess when the bar
+structure changed. A file carrying no `<harmony>` at all leaves the ABC's own
+chords alone, since that is a score that never had them rather than an
+instruction to erase them. Export preflights with `build_score` and uses the exact
 piano-roll ticks (`ROLL_PPQ = 256`) as MusicXML divisions, so importing a file
 that was not edited returns the original ABC byte-for-byte.
 
@@ -52,6 +55,38 @@ KINDS = {
     "7sus4": "suspended-fourth",
     "m(maj7)": "major-minor",
 }
+
+# Inverse of KINDS, for import. Two ABC qualities ("sus4" and "7sus4") export to
+# the same `suspended-fourth`, so the mapping is not injective; a `text`
+# attribute on <kind> wins when the editor that wrote the file supplies one
+# (MuseScore does), and this table is only the fallback.
+KIND_SYMBOLS = {
+    "major": "",
+    "minor": "m",
+    "diminished": "dim",
+    "augmented": "aug",
+    "dominant": "7",
+    "major-seventh": "maj7",
+    "minor-seventh": "m7",
+    "diminished-seventh": "dim7",
+    "half-diminished": "m7b5",
+    "suspended-fourth": "sus4",
+    "suspended-second": "sus2",
+    "major-sixth": "6",
+    "minor-sixth": "m6",
+    "major-minor": "m(maj7)",
+}
+
+STEP_ALTERS = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}
+
+
+class BarCountMismatch(AbcError):
+    """The file does not have the loaded score's bar count.
+
+    Its own class, not a plain `AbcError`, so `import_musicxml` can tell "this
+    file belongs to another score" apart from "this file is malformed" and fall
+    back to building a fresh score instead of reporting a dead end.
+    """
 
 BEAT_UNITS = {
     "maxima": 32, "long": 16, "breve": 8, "whole": 4, "half": 2,
@@ -534,7 +569,7 @@ def _qn_text(ticks):
     return f"quarter-note {ticks / ROLL_PPQ:g}"
 
 
-def _rebuild_structured(info, score, tracks, bar_list):
+def _rebuild_structured(info, score, tracks, bar_list, new_chords=None):
     """Replace the notes of a variable-meter score without touching its shape.
 
     `build_score` can only serialise a uniform grid, so here the original ABC's
@@ -546,8 +581,12 @@ def _rebuild_structured(info, score, tracks, bar_list):
                        "Partitura view instead of importing MusicXML.")
     text = info["abc"]
     chords = {}
-    for when, symbol in score.voices["Vocal"].chords:
-        chords[int(when * ROLL_PPQ)] = symbol
+    if new_chords is None:
+        for when, symbol in score.voices["Vocal"].chords:
+            chords[int(when * ROLL_PPQ)] = symbol
+    else:
+        for chord in new_chords:
+            chords[chord["start"]] = chord["symbol"]
 
     grid = 0
     for voice in VOICE_ORDER:
@@ -595,12 +634,14 @@ def _rebuild_structured(info, score, tracks, bar_list):
 
 
 def import_song(score_abc, data, name="song.musicxml"):
-    """Replace both voices with the notes from a full-song MusicXML file.
+    """Replace both voices with the notes and chords from a full-song MusicXML file.
 
-    The ABC controls bars, sections, tempo, key, and chords. The file must keep
-    the same number of full measures. Returns an `inspect_score`-shaped dict
-    plus an `import` summary. If the notes did not change, the original ABC is
-    returned untouched (fast path), so exporting and re-importing is lossless.
+    The ABC controls bars, sections, tempo and key; the file supplies the notes
+    and the chord symbols on the Vocal staff. It must keep the same number of
+    full measures. Returns an `inspect_score`-shaped dict plus an `import`
+    summary, whose `chords_changed` lists every harmony edit by bar. If neither
+    the notes nor the chords changed, the original ABC is returned untouched
+    (fast path), so exporting and re-importing is lossless.
     """
     info = inspect_score(score_abc)
     score, bar_list = _bar_list(info)
@@ -612,10 +653,17 @@ def import_song(score_abc, data, name="song.musicxml"):
     vocal_part, ins_part, source, warnings = _identify_parts(root, parts, name)
     default_divisions = _default_divisions(root)
 
-    vocal_notes, markers = _parse_part(vocal_part, "Vocal", info, bar_list, default_divisions, name)
-    ins_notes, _ = _parse_part(ins_part, "Ins", info, bar_list, default_divisions, name)
+    vocal_notes, markers, vocal_harmony = _parse_part(
+        vocal_part, "Vocal", info, bar_list, default_divisions, name, warnings)
+    ins_notes, _, ins_harmony = _parse_part(
+        ins_part, "Ins", info, bar_list, default_divisions, name, [])
+    if ins_harmony:
+        warnings.append(f"{name}: chord symbols on the Ins staff were ignored; "
+                        "this dialect keeps chords on the Vocal staff.")
 
     roll = info["roll"]
+    chords = [{"start": start, "symbol": symbol}
+              for start, symbol in sorted(vocal_harmony, key=lambda item: item[0])]
     tracks = {"Vocal": sorted(vocal_notes, key=lambda note: note["start"]),
               "Ins": sorted(ins_notes, key=lambda note: note["start"])}
     for voice in VOICE_ORDER:
@@ -629,13 +677,23 @@ def import_song(score_abc, data, name="song.musicxml"):
     if actual and actual != expected:
         warnings.append(f"{name}: rehearsal marks do not match the ABC sections; the ABC sections win.")
 
-    unchanged = tracks == roll["tracks"]
+    # A file with no <harmony> at all is a file that never carried chords (Logic
+    # exports, or a stripped score) -- not an instruction to erase them. Only a
+    # file that does carry chord symbols replaces the ABC's own.
+    if not chords and roll["chords"]:
+        warnings.append(f"{name}: the file carries no chord symbols, so the ABC's chords were kept.")
+        chords = list(roll["chords"])
+
+    # The chords take part in the "nothing changed" test on purpose: editing only
+    # the harmony in MuseScore leaves every note identical, and without this the
+    # fast path below would hand back the original ABC and drop the new chords.
+    unchanged = tracks == roll["tracks"] and chords == roll["chords"]
     if unchanged:
         result = dict(info)
     elif info["grid_available"]:
-        result = build_score({**info, "roll": {**roll, "tracks": tracks}})
+        result = build_score({**info, "roll": {**roll, "tracks": tracks, "chords": chords}})
     else:
-        result = _rebuild_structured(info, score, tracks, bar_list)
+        result = _rebuild_structured(info, score, tracks, bar_list, chords)
 
     notes = {voice: len(tracks[voice]) for voice in VOICE_ORDER}
     result["import"] = {
@@ -646,10 +704,167 @@ def import_song(score_abc, data, name="song.musicxml"):
         "parts": {voice: {"notes": notes[voice]} for voice in VOICE_ORDER},
         "source": source,
         "unchanged": unchanged,
+        "chords": len(chords),
+        "chords_changed": _chord_diff(chords, roll["chords"], bar_list),
         "warnings": warnings,
         "markers": [{"measure": measure + 1, "text": text} for measure, text in markers],
     }
     return result
+
+
+def _chord_diff(new, old, bar_list):
+    """List the chords the import moved, added or removed, for the summary.
+
+    Reported per bar (1-based) so the caller can say "measure 1: C#m -> A"
+    instead of quoting raw ticks.
+    """
+    def bar_of(start):
+        for index, entry in enumerate(bar_list, 1):
+            if entry["start"] <= start < entry["start"] + entry["length"]:
+                return index
+        return None
+
+    previous = {chord["start"]: chord["symbol"] for chord in old}
+    current = {chord["start"]: chord["symbol"] for chord in new}
+    changes = []
+    for start in sorted(set(previous) | set(current)):
+        was, now = previous.get(start), current.get(start)
+        if was != now:
+            changes.append({"measure": bar_of(start), "start": start, "from": was, "to": now})
+    return changes
+
+
+def import_standalone(data, name="song.musicxml", default_bpm=120):
+    """Build a whole ABC from a MusicXML file, with no score loaded first.
+
+    `import_song` needs an ABC as a mould: it takes bars, sections, tempo and
+    key from there and only the notes and chords from the file. That is right
+    for round trips but useless when MuseScore is where the song actually
+    lives, so this entry point derives the mould from the file itself -- the
+    measure count, `<time>`, `<key>`, the tempo, and the rehearsal marks that
+    `export_song` writes for sections -- builds an empty score of that shape,
+    and then runs the ordinary import on top of it. Every rule and warning of
+    `import_song` therefore still applies.
+
+    Scores that change meter mid-song are refused, because `build_score`
+    serialises one uniform grid; import those onto their ABC instead.
+    """
+    raw = _coerce_bytes(data)
+    if len(raw) > MAX_FILE_BYTES:
+        raise AbcError(f"The MusicXML file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB.")
+    root = _parse_root(raw, name)
+    parts = [element for element in root if _local(element.tag) == "part"]
+    vocal_part, _, _, warnings = _identify_parts(root, parts, name)
+    measures = _children(vocal_part, "measure")
+    if not measures:
+        raise AbcError(f"MusicXML file {name!r}: the Vocal part has no measures.")
+
+    meters = set()
+    for measure in measures:
+        for attributes in _children(measure, "attributes"):
+            time = _child(attributes, "time")
+            if time is None:
+                continue
+            beats, beat_types = _children(time, "beats"), _children(time, "beat-type")
+            if len(beats) != 1 or len(beat_types) != 1:
+                raise AbcError(f"MusicXML file {name!r}: composite time signatures are not supported.")
+            meters.add((_integer_text(beats[0], "beats"), _integer_text(beat_types[0], "beat-type")))
+    if not meters:
+        raise AbcError(f"MusicXML file {name!r}: no time signature; add one in the notation program.")
+    if len(meters) > 1:
+        raise AbcError(f"MusicXML file {name!r} changes meter mid-song. Load its ABC first and use the "
+                       "ordinary MusicXML import, which supports per-bar meters.")
+    beats, beat_type = next(iter(meters))
+    meter = f"{beats}/{beat_type}"
+
+    key_values = _key_values(root)
+    if len(key_values) > 1:
+        raise AbcError(f"MusicXML file {name!r} changes key mid-song; import it onto its ABC instead.")
+    if key_values:
+        fifths, mode = next(iter(key_values))
+        if mode not in ("major", "minor"):
+            warnings.append(f"{name}: key mode {mode!r} is not major or minor; read as major.")
+            mode = "major"
+        minor = mode == "minor"
+        candidates = [candidate for candidate, value in KEYS.items()
+                      if value == fifths and candidate.endswith("m") == minor]
+        if not candidates:
+            raise AbcError(f"MusicXML file {name!r}: {fifths} sharps/flats in {mode} is not a supported key.")
+        key = candidates[0]
+    else:
+        key = "C"
+        warnings.append(f"{name}: no key signature; the score was created in C major.")
+
+    tempos = _tempo_values(root)
+    if len(tempos) > 1:
+        bpm = min(tempos)
+        warnings.append(f"{name}: the file contains several tempos; the score was created at {bpm} BPM.")
+    elif tempos:
+        bpm = next(iter(tempos))
+    else:
+        bpm = default_bpm
+        warnings.append(f"{name}: no tempo; the score was created at {bpm} BPM.")
+    bpm = max(1, min(1000, bpm))
+
+    # Sections come from the rehearsal marks `export_song` writes. A file with
+    # none is one undivided section, which keeps hand-made MuseScore scores
+    # importable instead of demanding marks nobody added.
+    marks = {}
+    for index, measure in enumerate(measures):
+        for direction in _children(measure, "direction"):
+            for direction_type in _children(direction, "direction-type"):
+                for rehearsal in _children(direction_type, "rehearsal"):
+                    marks.setdefault(index, _text(rehearsal))
+    starts = sorted(marks)
+    if not starts or starts[0] != 0:
+        starts.insert(0, 0)
+    sections = []
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(measures)
+        sections.append({"name": marks.get(start) or "verse", "bars": end - start})
+
+    skeleton = build_score({
+        "bpm": bpm, "key": key, "meter": meter,
+        "roll": {"tracks": {"Vocal": [], "Ins": []}, "chords": [], "sections": sections},
+    })["abc"]
+
+    result = import_song(skeleton, raw, name)
+    summary = result["import"]
+    summary["standalone"] = True
+    summary["created"] = {"bars": len(measures), "meter": meter, "key": key, "bpm": bpm,
+                          "sections": [section["name"] for section in sections]}
+    # The skeleton was silent, so "chords changed" against it is noise.
+    summary["chords_changed"] = []
+    summary["unchanged"] = False
+    summary["warnings"] = warnings + [
+        warning for warning in summary["warnings"] if "chord symbols" not in warning]
+    return result
+
+
+def import_musicxml(score_abc, data, name="song.musicxml"):
+    """Import a MusicXML file, with or without a matching score loaded.
+
+    One entry point for the single **Import MusicXML** button, because the user
+    cannot be expected to know which of two imports their file needs. When the
+    file matches the loaded score bar for bar it is imported onto it, keeping
+    that ABC's sections, tempo and key -- the lossless round trip. When the bar
+    counts differ the file plainly belongs to another score (or the editor is
+    sitting on a blank one), so rather than refuse, the whole score is rebuilt
+    from the file. The `import` summary's `standalone` flag says which happened,
+    and either way the import is one undo step.
+    """
+    raw = _coerce_bytes(data)
+    if not isinstance(score_abc, str) or not score_abc.strip():
+        return import_standalone(raw, name)
+    try:
+        inspect_score(score_abc)
+    except AbcError:
+        # The score on screen does not even parse, so it cannot be a mould.
+        return import_standalone(raw, name)
+    try:
+        return import_song(score_abc, raw, name)
+    except BarCountMismatch:
+        return import_standalone(raw, name)
 
 
 def _coerce_bytes(data):
@@ -803,15 +1018,93 @@ def _measure_divisions(bar_ticks, divisions, name, voice, measure):
     return value.numerator
 
 
-def _parse_part(part, voice, info, bar_list, default_divisions, name):
+def _harmony_symbol(element, name, where, warnings):
+    """Read one <harmony> back into an ABC chord symbol.
+
+    The mirror of `_harmony`. Returns `None` for harmony this dialect cannot
+    name -- numeral/function harmony, `N.C.`, or a quality outside QUALITIES --
+    after recording a warning, so one exotic chord downgrades to "kept the old
+    symbol" instead of rejecting the whole file.
+    """
+    root = _child(element, "root")
+    if root is None:
+        # <function>/<numeral> harmony, or a chord diagram with no named root.
+        warnings.append(f"{name}: the chord in {where} has no root and was skipped; "
+                        "write chord symbols, not numerals.")
+        return None
+
+    step = _text(_child(root, "root-step")).upper()
+    if len(step) != 1 or step not in NATURAL:
+        warnings.append(f"{name}: unreadable chord root {step!r} in {where}; skipped.")
+        return None
+    alter_element = _child(root, "root-alter")
+    alter = 0
+    if alter_element is not None and _text(alter_element):
+        try:
+            alter = int(float(_text(alter_element)))
+        except ValueError:
+            warnings.append(f"{name}: unreadable chord root alteration in {where}; skipped.")
+            return None
+    if alter not in STEP_ALTERS:
+        warnings.append(f"{name}: chord root in {where} is altered by {alter}; skipped.")
+        return None
+    root_name = step + STEP_ALTERS[alter]
+
+    kind_element = _child(element, "kind")
+    if kind_element is None:
+        warnings.append(f"{name}: the chord in {where} has no <kind>; skipped.")
+        return None
+    kind_value = _text(kind_element)
+    if kind_value == "none":
+        # MuseScore writes this for "N.C."; silence is not a chord symbol here.
+        return None
+    quality = kind_element.get("text")
+    if quality is None or quality not in QUALITIES:
+        if quality is not None and quality not in QUALITIES:
+            # A text label we cannot spell (e.g. "add9"); fall back to <kind>.
+            quality = None
+        quality = KIND_SYMBOLS.get(kind_value) if quality is None else quality
+    if quality is None:
+        warnings.append(f"{name}: chord quality {kind_value!r} in {where} is outside the YuE2 ABC "
+                        "dialect; skipped.")
+        return None
+
+    bass_name = ""
+    bass = _child(element, "bass")
+    if bass is not None:
+        bass_step = _text(_child(bass, "bass-step")).upper()
+        if len(bass_step) != 1 or bass_step not in NATURAL:
+            warnings.append(f"{name}: unreadable bass note in {where}; the slash was dropped.")
+        else:
+            bass_alter_element = _child(bass, "bass-alter")
+            bass_alter = 0
+            if bass_alter_element is not None and _text(bass_alter_element):
+                try:
+                    bass_alter = int(float(_text(bass_alter_element)))
+                except ValueError:
+                    bass_alter = None
+            if bass_alter is None or bass_alter not in STEP_ALTERS:
+                warnings.append(f"{name}: unreadable bass alteration in {where}; the slash was dropped.")
+            else:
+                bass_name = "/" + bass_step + STEP_ALTERS[bass_alter]
+
+    symbol = root_name + quality + bass_name
+    if CHORD.fullmatch(symbol) is None:
+        warnings.append(f"{name}: chord {symbol!r} in {where} is outside the YuE2 ABC dialect; skipped.")
+        return None
+    return symbol
+
+
+def _parse_part(part, voice, info, bar_list, default_divisions, name, warnings):
     measures = _children(part, "measure")
     if len(measures) != info["bars"]:
-        raise AbcError(f"MusicXML file {name!r}: the {voice} part has {len(measures)} measure(s), but the score "
-                       f"has {info['bars']}. Keep the bar structure when editing.")
+        raise BarCountMismatch(
+            f"MusicXML file {name!r}: the {voice} part has {len(measures)} measure(s), but the score "
+            f"has {info['bars']}. Keep the bar structure when editing.")
     total = info["roll"]["total_ticks"]
     divisions = default_divisions
     open_tie = None
-    notes, markers = [], []
+    notes, markers, harmonies = [], [], []
 
     for measure_index, measure in enumerate(measures):
         if (measure.get("implicit") or "").lower() in ("yes", "true") or \
@@ -819,6 +1112,7 @@ def _parse_part(part, voice, info, bar_list, default_divisions, name):
             raise AbcError(f"MusicXML file {name!r}: measure {measure_index + 1} of {voice} is a pickup; "
                            "the score uses full measures.")
         cursor, expected = 0, None
+        pending_harmony = []
         entry = bar_list[measure_index]
         bar_ticks = entry["length"]
         expected_meter = entry["meter"]
@@ -862,6 +1156,14 @@ def _parse_part(part, voice, info, bar_list, default_divisions, name):
                                        f"{expected_meter[0]}/{expected_meter[1]} at measure {measure_index + 1}. "
                                        "Keep the meter when editing.")
                 continue
+            if tag == "harmony":
+                # <harmony> precedes the note it sits over, so the running
+                # cursor is its offset. Ticks are resolved once the measure
+                # ends, because <divisions> may be declared after this point.
+                symbol = _harmony_symbol(element, name, f"measure {measure_index + 1} of {voice}", warnings)
+                if symbol is not None:
+                    pending_harmony.append((cursor, symbol))
+                continue
             if tag == "note":
                 cursor, expected, open_tie = _parse_note(
                     element, voice, name, measure_index, cursor, expected, bar_ticks, total,
@@ -900,9 +1202,17 @@ def _parse_part(part, voice, info, bar_list, default_divisions, name):
             raise AbcError(f"MusicXML file {name!r}: measure {measure_index + 1} of {voice} is {kind} "
                            f"({cursor} of {expected} divisions). Keep full measures.")
 
+        for offset, symbol in pending_harmony:
+            offset_ticks = Fraction(offset * ROLL_PPQ, divisions)
+            if offset_ticks.denominator != 1:
+                warnings.append(f"{name}: the chord in measure {measure_index + 1} of {voice} is off the "
+                                f"editor's 1/{ROLL_PPQ}-quarter grid and was snapped to the bar line.")
+                offset_ticks = Fraction(0)
+            harmonies.append((measure_start + int(offset_ticks), symbol))
+
     if open_tie is not None:
         raise AbcError(f"MusicXML file {name!r}: the {voice} part ends with an unterminated tie.")
-    return notes, markers
+    return notes, markers, harmonies
 
 
 def _parse_note(element, voice, name, measure_index, cursor, expected, bar_ticks, total,

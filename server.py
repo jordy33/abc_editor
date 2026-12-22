@@ -6,7 +6,7 @@ and adds the editor's full-song MusicXML bridge:
     POST /fl_yue2/score/validate           ->  app.score.inspect_score
     POST /fl_yue2/score/build              ->  app.score.build_score
     POST /fl_yue2/score/musicxml/export    ->  app.musicxml.export_song
-    POST /fl_yue2/score/musicxml/import    ->  app.musicxml.import_song
+    POST /fl_yue2/score/musicxml/import    ->  app.musicxml.import_musicxml
 
 The request/response contract for the first two is identical to the ComfyUI
 node's, so the browser code only had to swap `api.fetchApi(path)` for
@@ -30,7 +30,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app.musicxml import export_song, import_song
+from app.musicxml import export_song, import_musicxml
 from app.score import DEFAULT_SCORE, AbcError, build_score, inspect_score
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
@@ -122,7 +122,7 @@ class EditorHandler(SimpleHTTPRequestHandler):
             blob = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise AbcError(f"MusicXML file {name!r} is not valid base64.")
-        return import_song(data.get("score_abc"), blob, name)
+        return import_musicxml(data.get("score_abc"), blob, name)
 
     def do_POST(self):
         route = self.path.split("?", 1)[0]

@@ -858,6 +858,173 @@ def test_variable_meter_import_checks_each_measure():
     expected_error(VARIABLE, mutate(file["data"], meter), "at measure 2")
 
 
+def test_import_brings_chord_edits_back():
+    """Chords retyped in MuseScore must reach the ABC even with the notes intact.
+
+    This is the MuseScore round trip: alter the harmony there, come back to ABC
+    for YuE2. Every note stays identical, so the "nothing changed" fast path has
+    to consult the chords or the edit is silently dropped.
+    """
+    info, _, file, _ = check_roundtrip(CHORDS)
+
+    def retune(root):
+        harmonies = elements(root, "harmony")
+        step = child(harmonies[0], "root")
+        child(step, "root-step").text = "A"
+        kind = child(harmonies[0], "kind")
+        kind.text, kind.attrib = "minor", {"text": "m"}
+
+    imported = import_song(CHORDS, mutate(file["data"], retune), "edited.musicxml")
+    summary = imported["import"]
+    assert summary["unchanged"] is False
+    assert summary["chords"] == len(info["roll"]["chords"])
+    assert imported["roll"]["tracks"] == info["roll"]["tracks"], "notes must not move"
+    assert imported["roll"]["chords"][0]["symbol"] == "Am"
+    assert summary["chords_changed"] == [
+        {"measure": 1, "start": 0, "from": "Cm7b5", "to": "Am"}]
+    assert summary["warnings"] == []
+    assert '"Am"' in imported["abc"]
+
+
+def test_import_keeps_chords_when_the_file_has_none():
+    """A file that never carried harmony must not erase the ABC's chords."""
+    _, _, file, _ = check_roundtrip(CHORDS)
+
+    def strip(root):
+        for measure in [m for part in parts(root) for m in measures(part)]:
+            for harmony in [e for e in measure if local(e) == "harmony"]:
+                measure.remove(harmony)
+
+    imported = import_song(CHORDS, mutate(file["data"], strip), "bare.musicxml")
+    assert imported["import"]["unchanged"] is True
+    assert imported["abc"] == inspect_score(CHORDS)["abc"]
+    assert any("no chord symbols" in warning for warning in imported["import"]["warnings"])
+
+
+def test_import_warns_about_chords_outside_the_dialect():
+    """An exotic chord is skipped with a warning, not an exception."""
+    _, _, file, _ = check_roundtrip(CHORDS)
+
+    def exotic(root):
+        kind = child(elements(root, "harmony")[0], "kind")
+        kind.text, kind.attrib = "dominant-ninth", {"text": "9"}
+
+    imported = import_song(CHORDS, mutate(file["data"], exotic), "exotic.musicxml")
+    warnings = imported["import"]["warnings"]
+    assert any("outside the YuE2 ABC dialect" in warning for warning in warnings)
+    assert [chord["symbol"] for chord in imported["roll"]["chords"]] == [
+        "Cdim7", "Cm(maj7)", "C7sus4", "Csus2", "Caug"], "the other chords survive"
+
+
+def test_import_ignores_chords_on_the_ins_staff():
+    """This dialect keeps harmony on Vocal; Ins harmony is reported, not applied."""
+    _, _, file, _ = check_roundtrip(CHORDS)
+
+    def add_to_ins(root):
+        harmony = elements(root, "harmony")[0]
+        target = measures(parts(root)[1])[0]
+        target.insert(0, ET.fromstring(ET.tostring(harmony)))
+
+    imported = import_song(CHORDS, mutate(file["data"], add_to_ins), "ins.musicxml")
+    assert any("Ins staff were ignored" in warning for warning in imported["import"]["warnings"])
+    assert imported["roll"]["chords"] == inspect_score(CHORDS)["roll"]["chords"]
+
+
+def test_standalone_import_rebuilds_the_whole_score():
+    """A MusicXML file alone must yield the same ABC as importing onto its ABC.
+
+    This is the "I live in MuseScore" path: no score loaded, no mould to supply.
+    Meter, key, tempo and the section names all come back out of the file.
+    """
+    for source in (GENERIC, CHORDS, DEFAULT_SCORE):
+        info, _, file, imported = check_roundtrip(source)
+        standalone = musicxml.import_standalone(file["data"], file["name"])
+        summary = standalone["import"]
+        assert standalone["abc"] == info["abc"], "standalone must match the ABC it came from"
+        assert summary["standalone"] is True
+        assert summary["created"]["bars"] == info["bars"]
+        assert summary["created"]["key"] == info["key"]
+        assert summary["created"]["bpm"] == info["bpm"]
+        assert summary["created"]["meter"] == info["meter"]
+        assert summary["created"]["sections"] == [
+            section["name"] for section in info["roll"]["sections"]]
+        assert summary["warnings"] == [], summary["warnings"]
+
+
+def test_standalone_import_fills_in_what_the_file_omits():
+    """Without a tempo or key the score is still built, with warnings saying so."""
+    _, _, file, _ = check_roundtrip(GENERIC)
+
+    def strip(root):
+        for element in list(root.iter()):
+            for child_element in [e for e in element if local(e) in ("sound", "key", "direction")]:
+                element.remove(child_element)
+
+    standalone = musicxml.import_standalone(mutate(file["data"], strip), "bare.musicxml")
+    summary = standalone["import"]
+    assert summary["created"]["key"] == "C"
+    assert summary["created"]["bpm"] == 120
+    # Rehearsal marks went with the <direction> elements, so one section is left.
+    assert summary["created"]["sections"] == ["verse"]
+    assert any("no key signature" in warning for warning in summary["warnings"])
+    assert any("no tempo" in warning for warning in summary["warnings"])
+
+
+def test_standalone_import_refuses_meter_changes():
+    """Variable-meter scores need their ABC; the error has to say so."""
+    _, _, file, _ = check_roundtrip(VARIABLE)
+    try:
+        musicxml.import_standalone(file["data"], file["name"])
+    except AbcError as error:
+        assert "changes meter mid-song" in str(error), error
+        assert "Load its ABC first" in str(error), error
+    else:
+        raise AssertionError("a variable-meter file must be refused")
+
+
+def test_one_import_picks_the_right_path():
+    """The single button must handle both cases without the user choosing.
+
+    Matching bar count -> import onto the loaded score (round trip). Anything
+    else -> rebuild from the file, rather than the dead-end bar-count error.
+    """
+    info, _, file, _ = check_roundtrip(CHORDS)
+
+    onto = musicxml.import_musicxml(CHORDS, file["data"], file["name"])
+    assert onto["import"].get("standalone") is not True
+    assert onto["import"]["unchanged"] is True
+    assert onto["abc"] == info["abc"]
+
+    # A blank 4-bar score: the old code raised "has 4 measures" and stopped.
+    blank = inspect_score(GENERIC)["abc"]
+    assert inspect_score(blank)["bars"] != info["bars"], "fixtures must differ in length"
+    rebuilt = musicxml.import_musicxml(blank, file["data"], file["name"])
+    assert rebuilt["import"]["standalone"] is True
+    assert rebuilt["abc"] == info["abc"], "the rebuilt score is the file's own score"
+
+    # No score at all, and a score too broken to parse, both rebuild.
+    for base in ("", "   ", "X:1\nnot an abc at all\n"):
+        result = musicxml.import_musicxml(base, file["data"], file["name"])
+        assert result["import"]["standalone"] is True, base
+        assert result["abc"] == info["abc"]
+
+
+def test_malformed_files_still_report_their_own_error():
+    """Only a bar-count mismatch falls back; real damage must still be named."""
+    _, _, file, _ = check_roundtrip(CHORDS)
+
+    def wreck(root):
+        note = first_note(first_measure(parts(root)[0]))
+        child(note, "duration").text = "0"
+
+    try:
+        musicxml.import_musicxml(CHORDS, mutate(file["data"], wreck), "broken.musicxml")
+    except AbcError as error:
+        assert "zero-length note" in str(error), error
+    else:
+        raise AssertionError("a malformed file must not be silently rebuilt")
+
+
 def _run():
     """Minimal runner so the tests work without pytest installed."""
     tests = [(name, obj) for name, obj in sorted(globals().items())

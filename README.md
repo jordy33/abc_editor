@@ -534,20 +534,40 @@ import.
 
 ### Import rules
 
-The loaded ABC defines the song. The MusicXML file supplies **notes only**, for
-both voices at once:
+**Import MusicXML** handles two situations with one button, and the status line
+says which one happened:
+
+- **The file matches the loaded score bar for bar** — the normal round trip.
+  The ABC keeps its sections, tempo and key; the file supplies notes and chords.
+  The rules below apply.
+- **It does not match, or no score is loaded** — the file belongs to another
+  song, so the **whole score is rebuilt from it**: bar count, meter, key, tempo
+  and section names all come out of the file. This is how a MuseScore score
+  becomes ABC without having an ABC first. **Undo** restores what was there.
+
+A malformed file is still reported as an error rather than rebuilt, so a real
+problem is never hidden behind a fresh score.
+
+In the matching case the loaded ABC defines the song, and the MusicXML file
+supplies **notes and chord symbols**, for both voices at once:
 
 - **Imported:** the start, duration, and pitch of every note in `Vocal` and
-  `Ins`.
-- **Not imported:** bar count and arrangement, section names, chords, tempo,
-  meter, and key. These always come from the ABC.
+  `Ins`, plus the chord symbols written on the `Vocal` staff.
+- **Not imported:** bar count and arrangement, section names, tempo, meter, and
+  key. These always come from the ABC.
 - **Replacement:** both voices are replaced by what the file contains. An empty
   `Ins` part therefore clears the instrumental line — that is how you delete a
   part.
-- **Unchanged files:** if the imported notes match the ABC exactly, the original
-  ABC is returned byte-for-byte. If you changed notes, the ABC is rebuilt in
-  canonical form (for example `L:` may change and accidentals may be respelled);
-  the notes themselves are exact.
+- **Chords:** harmony in the file **replaces** the ABC's chords, so you can
+  retype the progression in MuseScore and bring it back. A file with **no**
+  `<harmony>` at all leaves the ABC's chords untouched — that is a score which
+  never carried them, not a request to erase them. Chord symbols outside the
+  ABC dialect (`add9`, `9`, `N.C.`, numerals) are skipped with a warning, and
+  harmony on the `Ins` staff is reported and ignored.
+- **Unchanged files:** if the imported notes **and chords** match the ABC
+  exactly, the original ABC is returned byte-for-byte. If you changed either,
+  the ABC is rebuilt in canonical form (for example `L:` may change and
+  accidentals may be respelled); the notes themselves are exact.
 - **Ties:** tied segments are merged into one note. An unclosed `tie start`, or
   a `tie stop` with no matching start, is rejected.
 
@@ -587,12 +607,15 @@ rename parts; naming them back to **Vocal** and **Ins** avoids the warning.
 MusicXML could carry much more than this bridge writes. The ABC remains
 authoritative for:
 
-- chord symbols (edit them with **`Chords…`**);
 - section names and order;
 - one tempo, meter, and key signature for the whole song.
 
+Chord symbols travel **both ways** (see **Chords** under [Import
+rules](#import-rules)); everything else in the list above comes from the ABC.
+
 On import, lyrics, slurs, articulations, dynamics, instruments, and transposition
-in the file are ignored or rejected; only note start, duration, and pitch matter.
+in the file are ignored or rejected; beyond the chord symbols, only note start,
+duration, and pitch matter.
 The exported programs (Voice Oohs / piano) are only a notation-program preview
 convention.
 
@@ -605,8 +628,9 @@ are rejected instead of being silently reduced.
 
 1. Open the `.abc` from YuE2 and click **Export MusicXML**.
 2. Save `yue2-score.musicxml` and open it in MuseScore or Logic Pro.
-3. Edit the `Vocal` and `Ins` staves. Do not change the number of measures, the
-   meter, or the key signature.
+3. Edit the `Vocal` and `Ins` staves, and the chord symbols if you want to
+   rework the harmony there. Do not change the number of measures, the meter,
+   or the key signature.
 4. Export **uncompressed MusicXML** (`.musicxml` or `.xml`, not `.mxl`).
 5. Back in the editor, click **Import MusicXML** and choose that file.
 6. Fix anything reported (bar count, overlap, unsupported notation) and import
@@ -621,12 +645,17 @@ measures per part. Both re-import byte-for-byte unchanged.
 
 - **MuseScore:** *File > Open* the `.musicxml`, edit, then *File > Export* and
   choose **Uncompressed MusicXML**. Keep both parts and do not add staves.
+  To retype the harmony, select the first note of the bar on the **`Vocal`**
+  staff, press <kbd>⌘</kbd>+<kbd>K</kbd> (<kbd>Ctrl</kbd>+<kbd>K</kbd> on
+  Windows), type the chord (`C#m`, `A`, `F#m`…), then <kbd>Tab</kbd> to jump to
+  the next measure and <kbd>Esc</kbd> to finish. Keep chords on the `Vocal`
+  staff: harmony on `Ins` is ignored on import.
 - **Logic Pro:** open the `.musicxml`, edit, and export **MusicXML** (not MIDI).
   If Logic adds a pickup, tuplets, or a chord voice, the import names the
   measure that caused the problem instead of guessing.
 - To change notes only, leave tempo, key, meter, section marks, and chord
-  symbols alone. They are ignored on import anyway, but keeping them makes
-  repeated round trips predictable.
+  symbols alone. Tempo, key, meter and marks are ignored on import anyway, but
+  the chord symbols are not — retyping one changes the ABC.
 
 ---
 
@@ -969,10 +998,11 @@ Further limits worth knowing before you plan around them:
   piano roll. See [Scores with meter or key changes](#scores-with-meter-or-key-changes).
 - **Two monophonic voices, no bass or chord voice.** Harmony is expressed
   through chord symbols and slash chords. See [Harmony: chords and bass](#harmony-chords-and-bass).
-- **MusicXML is notes-only.** Note start, duration, and pitch make the round
-  trip; velocity, articulation, lyrics, slurs, and instrument choice are not
-  preserved. The ABC remains the source of truth, so importing a file replaces
-  both voices at once.
+- **MusicXML carries notes and chord symbols.** Note start, duration, pitch and
+  the chord symbols on the `Vocal` staff make the round trip; velocity,
+  articulation, lyrics, slurs, and instrument choice are not preserved. The ABC
+  stays the source of truth for bars, sections, tempo and key, so importing a
+  file replaces both voices at once.
 - **The file must keep the ABC's bar structure.** Changing the number of
   measures, the meter, or the key signature in the notation program makes the
   import fail with a message naming the problem. Pickups, tuplets, grace notes,

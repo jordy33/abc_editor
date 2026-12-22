@@ -70,6 +70,7 @@ class ScoreEditor {
         button(toolbar, "Export ABC", () => this.export(), true);
         this.xmlExportButton = button(toolbar, "Export MusicXML", () => this.exportMusicXml(), true);
         this.xmlImportButton = button(toolbar, "Import MusicXML", () => this.xmlFile.click(), true);
+        this.helpButton = button(toolbar, "MuseScore help", () => this.toggleHelp(), true);
         this.undoButton = button(toolbar, "Undo", () => this.restore(false), true);
         this.redoButton = button(toolbar, "Redo", () => this.restore(true), true);
         button(toolbar, "Expand / close", () => this.expand(!this.expanded), true);
@@ -123,6 +124,7 @@ class ScoreEditor {
             this.timer = setTimeout(() => this.validate(), 450);
         };
         el("p", "Piano-roll preview plays a simple melody sound; the Partitura view plays a General MIDI piano. This editor only reads and writes ABC notation — it does not generate the final audio.", this.content).className = "help";
+        this.helpPanel = this.buildMuseScoreHelp();
 
         this.observer = new ResizeObserver(() => this.scheduleLayout());
         this.observer.observe(this.content);
@@ -291,6 +293,84 @@ class ScoreEditor {
         if (this.pane === "notation") this.notationView.render();
     }
 
+    /* What a MusicXML file must contain to come back in as a score. Written out
+       in the editor because the round trip fails late and cryptically otherwise:
+       a missing staff or a resequenced rehearsal mark only shows up on import.
+       Shortcuts verified against handbook.musescore.org (text/chord-symbols,
+       text/rehearsal-marks). */
+    buildMuseScoreHelp() {
+        const panel = el("div", null, this.content);
+        panel.className = "help-panel";
+        panel.hidden = true;
+
+        const section = (title) => {
+            el("h3", title, panel);
+            const list = el("ul", null, panel);
+            return (text) => el("li", text, list);
+        };
+
+        el("h2", "What this editor needs from MuseScore", panel);
+        el("p", "A score is two monophonic staves plus chord symbols. Keep these and the "
+            + "round trip works; break one and the import stops and says which.", panel);
+
+        let add = section("The two staves");
+        add("The score must have exactly two staves, in this order: Vocal first, Ins second. "
+            + "Export MusicXML names them for you — keep those names.");
+        add("One note at a time on each staff. No chords (stacked noteheads), no second voice, "
+            + "no divisi. Both YuE2 voices are monophonic, so polyphony is rejected rather than "
+            + "silently flattened.");
+        add("One staff per part. Do not add a grand staff, a piano reduction, or extra instruments.");
+        add("Concert pitch. A transposing instrument is rejected — write it as it sounds.");
+
+        add = section("Chord symbols (the harmony)");
+        add("Put them on the Vocal staff. Chords on Ins are ignored on import.");
+        add("To enter one: click the note or rest where it goes, press ⌘K (Ctrl+K on Windows), "
+            + "type the chord, then ⌘→ (Ctrl+→) to jump to the next measure. Esc finishes.");
+        add("Space moves to the next note or beat, not the next bar — use ⌘→ for one chord per bar.");
+        add("Spelling that survives the trip: root A–G with #, b, ## or bb; then nothing for major, "
+            + "or m, dim, aug, 7, maj7, m7, dim7, m7b5, sus4, sus2, 6, m6, 7sus4, m(maj7). "
+            + "Slash bass like C#m/G# works too.");
+        add("Anything richer — add9, 9, 11, 13, alterations, N.C., Roman numerals or Nashville "
+            + "numbers — cannot be written in this ABC dialect. It is skipped with a warning and "
+            + "the bar keeps no chord, so avoid it.");
+        add("Chords replace the ABC's own. A file with no chord symbols at all leaves them alone.");
+
+        add = section("Section labels (intro, verse, chorus…)");
+        add("Sections travel as rehearsal marks. Click the first note or rest of the section, "
+            + "press ⌘M (Ctrl+M on Windows), and type the name: intro, verse, pre-chorus, chorus, "
+            + "bridge, interlude, outro.");
+        add("Do not use Tools → Resequence Rehearsal Marks. It renames every mark to A, B, C and "
+            + "destroys the section names.");
+        add("Marks dropped from the Text palette are auto-named A, B, C — type the real name instead.");
+        add("Section names are only read when the file rebuilds a whole score. When the file matches "
+            + "a loaded ABC, that ABC's sections win.");
+
+        add = section("Structure that must not change");
+        add("The same number of measures. Adding or removing one makes the file belong to a "
+            + "different song: the import then rebuilds the score from the file instead of "
+            + "merging into the loaded one.");
+        add("No pickup (anacrusis) measure, and no measure numbered 0.");
+        add("One meter and one key for the whole song, unless the ABC already changes meter per bar.");
+        add("No tuplets, grace notes, or cue notes. Straight rhythms only — anything off the "
+            + "1/256-quarter grid is rejected rather than rounded.");
+        add("Ties, not slurs, for a note held across a barline. An unclosed tie is rejected.");
+
+        add = section("Saving the file");
+        add("File → Export → Uncompressed MusicXML (.musicxml or .xml). Compressed .mxl is rejected.");
+        add("Lyrics, dynamics, articulations, slurs and instrument choices are ignored — only "
+            + "notes and chord symbols are read.");
+
+        el("p", "Tempo and key signature in the file are reported but not applied when a score is "
+            + "already loaded; the ABC keeps its own. They are used when the file builds a new score.",
+            panel).className = "help";
+        return panel;
+    }
+
+    toggleHelp() {
+        this.helpPanel.hidden = !this.helpPanel.hidden;
+        if (!this.helpPanel.hidden) this.helpPanel.scrollIntoView({ block: "nearest" });
+    }
+
     showPane(name) {
         if (name === "piano" && (!this.data || this.pianoButton.disabled)) return;
         if (name === "notation" && (!this.data || this.notationButton.disabled)) return;
@@ -455,10 +535,30 @@ class ScoreEditor {
         const notes = summary.notes || {};
         const warnings = summary.warnings || [];
         const name = summary.file || "the MusicXML file";
+        const changed = summary.chords_changed || [];
         const detail = `${summary.bars || 0} bars; Vocal ${notes.Vocal || 0} notes, Ins ${notes.Ins || 0} notes`;
-        let text = summary.unchanged
-            ? `Re-imported ${name} with no note changes (${detail}).`
-            : `Imported ${name} (${detail}). The ABC keeps its tempo, key, chords, and sections.`;
+        let text;
+        if (summary.standalone) {
+            // Say that the whole score was replaced, not just its notes: the file
+            // did not match what was loaded, so this is a bigger change than the
+            // button's name suggests, and Undo is the way back.
+            const made = summary.created || {};
+            text = `${name} did not match the loaded score, so a new score was built from it `
+                + `(${detail}): ${made.meter || "?"}, ${made.key || "?"}, ${made.bpm || "?"} BPM, `
+                + `${(made.sections || []).length} section(s). Undo restores the previous score.`;
+        } else if (summary.unchanged) {
+            text = `Re-imported ${name} with no note or chord changes (${detail}).`;
+        } else {
+            text = `Imported ${name} (${detail}). The ABC keeps its tempo, key, and sections.`;
+        }
+        if (changed.length) {
+            // Name the first few so a mistyped chord is obvious without diffing.
+            const shown = changed.slice(0, 3)
+                .map(item => `bar ${item.measure} ${item.from || "-"}→${item.to || "-"}`)
+                .join(", ");
+            text += ` ${changed.length} chord${changed.length === 1 ? "" : "s"} changed: ${shown}`
+                + (changed.length > 3 ? `, +${changed.length - 3} more.` : ".");
+        }
         if (warnings.length) {
             text += " " + warnings.slice(0, 2).join(" ");
             if (warnings.length > 2) text += ` (+${warnings.length - 2} more; see the browser console)`;
